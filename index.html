@@ -1,0 +1,294 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Tagged regions by military</title>
+<meta name="description" content="How many NationStates regions each raiding military has held tagged, day by day since 2012.">
+<style>
+:root {
+  color-scheme: light dark;
+  --accent: #b3367a;
+  accent-color: var(--accent);
+  font: 1rem/1.5 system-ui, sans-serif;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --accent: #f08cbf; }
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  padding: .75rem 1rem;
+  min-height: 100vh;
+  min-height: 100dvh;
+  display: flex;
+  flex-direction: column;
+  gap: .75rem;
+}
+h1 { margin: 0; font-size: 1.375rem; line-height: 1.2; }
+form { display: flex; flex-wrap: wrap; gap: .5rem 2rem; }
+fieldset {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 1rem;
+}
+legend { float: left; font-weight: 600; }
+label { display: inline-flex; align-items: center; gap: .35rem; cursor: pointer; }
+input { margin: 0; }
+#chart { flex: 1 0 420px; min-width: 0; }
+#chart p { margin: 0; padding: 4rem 1rem; text-align: center; }
+details { max-width: 75ch; }
+summary { cursor: pointer; font-weight: 600; }
+details ul { margin: .5rem 0 0; padding-left: 1.25rem; }
+a { color: var(--accent); }
+</style>
+<script defer src="https://cdn.jsdelivr.net/npm/echarts@6.1.0/dist/echarts.min.js"></script>
+</head>
+<body>
+<h1>Tagged regions by military</h1>
+<form id="controls">
+  <fieldset>
+    <legend>Show</legend>
+    <label><input type="radio" name="show" value="regions" checked>Regions</label>
+    <label><input type="radio" name="show" value="share">Share %</label>
+  </fieldset>
+  <fieldset>
+    <legend>Credit</legend>
+    <label><input type="radio" name="credit" value="lead" checked>Lead military</label>
+    <label><input type="radio" name="credit" value="every">Every military credited</label>
+  </fieldset>
+  <fieldset>
+    <legend>Holdings</legend>
+    <label><input type="radio" name="holdings" value="open" checked>Open tags</label>
+    <label><input type="radio" name="holdings" value="all">Include locked &amp; colonies</label>
+  </fieldset>
+</form>
+<main id="chart"><p>Loading…</p></main>
+<details>
+  <summary>How this is counted</summary>
+  <ul>
+    <li>Each day's NationStates region dump is searched for tags: regions with an empty executive delegate seat whose text, embassies or officer titles carry a military's signature.</li>
+    <li>A joint raid counts once, for the military that led it. "Every military credited" counts it for each one named, so those lines overlap and add up to more than the total.</li>
+    <li>"Open tags" leaves out regions with a password and regions refounded, guarded or occupied as colonies.</li>
+    <li>Dumps from before 26 August 2016 have no officer data, so older tags are found from region text and embassies only.</li>
+    <li>Dumps do not say which regions had a password. Past locks are inferred from today's list, so totals run above Purée's the further back you look.</li>
+    <li>The archive has no dumps from 27 April 2023 to 17 October 2024, and a few shorter gaps. Only Purée's total covers the long one.</li>
+    <li>"Unattributed" regions are clearly tagged but name no military.</li>
+  </ul>
+  <p>Detection rules build on <a href="https://esfalsa.com/puree/history">Purée</a> by Esfalsa. Data from <a href="https://archive.nsupc.dev/">NSArchive</a>. Code is AGPL-3.0, on <a href="https://github.com/audreyreal/tagged-region-history">GitHub</a>.</p>
+</details>
+
+<script type="module">
+const DAY = 86_400_000;
+const NAMED = ["lily", "tbh", "tbr", "den", "tre", "hydra", "firehelm"];
+const OTHER = "other", UNATTRIBUTED = "unattributed", OTHER_LABEL = "Other identified militaries";
+const MAX_EXTRA_SERIES = 20, MIN_PEAK = 40, MAX_TOOLTIP_ROWS = 15, MAX_OTHER_MEMBERS = 5;
+const PALETTE = ("#2f7ed8 #17a2a2 #c9a227 #6b8e23 #5b5bd6 #b5651d #00897b #c2185b #7cb342 #4a6fa5 " +
+  "#f4a261 #9c6ade #26c6da #a1887f #ef5350 #66bb6a #5c6bc0 #d4ac0d #ec407a #78909c " +
+  "#c77dff #4d7c0f #ff8a65 #0e7490 #b8c04a #a94064 #52b7f0 #8d6e3f #3fae8f #d08fb0 #6d5a8d #e6c86e #7fa99b #a63d1e #8fa3e8 #5d8a66").split(" ");
+const FIXED = {
+  lily: "#e0559a", tbh: "#3b3f46", tbr: "#8c2f39", den: "#e07b1a", tre: "#8e44ad",
+  hydra: "#2e9e5b", firehelm: "#d9372a", [OTHER]: "#b7a98a", [UNATTRIBUTED]: "#9aa0a6",
+};
+const TBH_DARK = "#aab2bf";
+
+const container = document.getElementById("chart");
+const controls = document.getElementById("controls");
+const darkScheme = matchMedia("(prefers-color-scheme: dark)");
+const longDate = new Intl.DateTimeFormat(undefined, { dateStyle: "long", timeZone: "UTC" });
+
+async function get(path) {
+  const response = await fetch(path, { cache: "no-cache" });
+  if (!response.ok) throw new Error(`${path}: HTTP ${response.status}`);
+  return response;
+}
+
+async function loadData() {
+  const [orgs, puree] = await Promise.all(
+    ["data/orgs.json", "data/puree.json"].map(async path => (await get(path)).json()));
+  const files = await Promise.all(
+    orgs.years.map(async year => (await get(`data/daily/${year}.jsonl`)).text()));
+  const rows = files.flatMap(text => text.trimEnd().split("\n").map(line => JSON.parse(line)));
+
+  // One point per dump, plus an empty one after the last day before each gap so areas break there.
+  const points = [];
+  for (const row of rows) {
+    const time = Date.parse(row.d), last = points.at(-1);
+    if (last && time - last.time > 3 * DAY) points.push({ time: last.time + DAY, row: null });
+    points.push({ time, row });
+  }
+  return { labels: orgs.labels, points, puree: new Map(Object.entries(puree).map(([d, n]) => [Date.parse(d), n])) };
+}
+
+/** Per-org daily counts for one Credit + Holdings choice, and which orgs get their own series. */
+function tally(points, credit, holdings) {
+  const parts = holdings === "all" ? ["open", "locked"] : ["open"];
+  const counts = new Map(), totals = new Uint32Array(points.length);
+  const add = (org, i, n) => {
+    if (!counts.has(org)) counts.set(org, new Uint32Array(points.length));
+    counts.get(org)[i] += n;
+  };
+  points.forEach(({ row }, i) => {
+    if (!row) return;
+    for (const part of parts) {
+      for (const [org, n] of Object.entries(row[part].lead)) {
+        add(org, i, n);
+        totals[i] += n;
+      }
+      if (credit === "every") for (const [org, n] of Object.entries(row[part].extra)) add(org, i, n);
+    }
+  });
+  const peaks = new Map([...counts].map(([org, daily]) => [org, daily.reduce((a, b) => Math.max(a, b), 0)]));
+  const others = [...counts.keys()]
+    .filter(org => !NAMED.includes(org) && org !== UNATTRIBUTED)
+    .sort((a, b) => peaks.get(b) - peaks.get(a));
+  const extra = others.filter(org => peaks.get(org) >= MIN_PEAK).slice(0, MAX_EXTRA_SERIES);
+  const rest = others.filter(org => !extra.includes(org));
+
+  const restTotals = new Uint32Array(points.length);
+  for (const org of rest) counts.get(org).forEach((n, i) => { restTotals[i] += n; });
+  counts.set(OTHER, restTotals);
+  for (const org of [...NAMED, UNATTRIBUTED]) if (!counts.has(org)) counts.set(org, new Uint32Array(points.length));
+  return { counts, totals, extra, rest };
+}
+
+/** Colors go to every org that has a series in any mode, by first appearance, so they never change between modes. */
+function assignColors(points, tallies) {
+  const wanted = new Set(Object.values(tallies).flatMap(t => t.extra));
+  const colors = { ...FIXED };
+  let next = 0;
+  for (const { row } of points) {
+    if (!row) continue;
+    for (const part of [row.open, row.locked]) for (const credit of [part.lead, part.extra]) {
+      for (const org of Object.keys(credit)) {
+        if (wanted.delete(org)) colors[org] = PALETTE[next++ % PALETTE.length];
+      }
+    }
+    if (!wanted.size) break;
+  }
+  return colors;
+}
+
+function start({ labels, points, puree }) {
+  const tallies = {};
+  for (const credit of ["lead", "every"]) for (const holdings of ["open", "all"]) {
+    tallies[`${credit} ${holdings}`] = tally(points, credit, holdings);
+  }
+  const colors = assignColors(points, tallies);
+  const indexOf = new Map(points.map(({ time }, i) => [time, i]));
+  const first = points[0].time, last = Math.max(points.at(-1).time, ...puree.keys());
+  const pureeLine = [...puree].filter(([time]) => time >= first).sort((a, b) => a[0] - b[0]);
+  const nameOf = org => org === OTHER ? OTHER_LABEL : labels[org] ?? org;
+  const colorOf = org => org === "tbh" && darkScheme.matches ? TBH_DARK : colors[org];
+
+  let chart, zoom = { start: 0, end: 100 }, selected = {};
+
+  function tooltip(time, { counts, totals, extra, rest }, credit, showPuree) {
+    const i = indexOf.get(time), total = i === undefined ? 0 : totals[i];
+    const lines = [`<b>${longDate.format(time)}</b>`];
+    if (i !== undefined && points[i].row) {
+      const share = n => total ? ` (${(n / total * 100).toFixed(1)}%)` : "";
+      const line = (org, text) =>
+        `<span style="color:${colorOf(org)}">●</span> ${nameOf(org)}${text}`;
+      const members = rest.map(org => [org, counts.get(org)[i]]).filter(([, n]) => n).sort((a, b) => b[1] - a[1]);
+      const memberText = () => {
+        const more = members.length - MAX_OTHER_MEMBERS;
+        return "<br><small>&emsp;" + members.slice(0, MAX_OTHER_MEMBERS).map(([org, n]) => `${nameOf(org)} ${n}`).join(", ") +
+          (more > 0 ? `, +${more} more` : "") + "</small>";
+      };
+      // With every military credited the small ones overlap, so a sum would mislead: name them only.
+      const shown = [...NAMED, ...extra, UNATTRIBUTED, ...(credit === "lead" ? [OTHER] : [])]
+        .map(org => [org, counts.get(org)[i]]).filter(([, n]) => n).sort((a, b) => b[1] - a[1])
+        .map(([org, n]) => line(org, `: ${n.toLocaleString()}${share(n)}${org === OTHER ? memberText() : ""}`));
+      if (credit === "every" && members.length) shown.push(line(OTHER, memberText()));
+      lines.push(`Total: ${total.toLocaleString()}`, ...shown.slice(0, MAX_TOOLTIP_ROWS));
+      if (shown.length > MAX_TOOLTIP_ROWS) lines.push(`+${shown.length - MAX_TOOLTIP_ROWS} more`);
+    } else {
+      lines.push("No dump in the archive");
+    }
+    if (showPuree && puree.has(time)) lines.push(`Purée total: ${puree.get(time).toLocaleString()}`);
+    return lines.join("<br>");
+  }
+
+  function render() {
+    const { show, credit, holdings } = Object.fromEntries(new FormData(controls));
+    const current = tallies[`${credit} ${holdings}`];
+    const stacked = credit === "lead", share = show === "share";
+    const showPuree = !share && stacked && holdings === "open";
+    const orgs = [...NAMED, ...current.extra, ...(stacked ? [OTHER] : []), UNATTRIBUTED];
+
+    const series = orgs.map(org => {
+      const daily = current.counts.get(org), color = colorOf(org);
+      return {
+        id: org, name: nameOf(org), type: "line", showSymbol: false, emphasis: { disabled: true }, color,
+        lineStyle: { width: stacked ? 0 : 1.5 },
+        ...(stacked && { stack: "tags", areaStyle: { opacity: 0.9 } }),
+        data: points.map(({ time, row }, i) => {
+          if (!row || share && !current.totals[i]) return [time, null];
+          return [time, share ? daily[i] / current.totals[i] * 100 : daily[i]];
+        }),
+      };
+    });
+    if (showPuree) series.push({
+      id: "puree", name: "Purée total", type: "line", showSymbol: false, emphasis: { disabled: true }, z: 5,
+      color: darkScheme.matches ? "#fff" : "#000", lineStyle: { width: 1, type: "dashed" }, data: pureeLine,
+    });
+
+    chart.setOption({
+      animation: false,
+      useUTC: true,
+      backgroundColor: "transparent",
+      textStyle: { fontFamily: "system-ui, sans-serif" },
+      grid: { left: 52, right: 16, top: 44, bottom: 76 },
+      legend: { type: "scroll", top: 4, left: 0, right: 0, icon: "roundRect", itemWidth: 14, itemHeight: 10, selected },
+      tooltip: {
+        trigger: "axis", confine: true, transitionDuration: 0,
+        extraCssText: "max-width: min(26rem, 85vw); white-space: normal;",
+        formatter: params => tooltip(params[0].value[0], current, credit, showPuree),
+      },
+      xAxis: { type: "time", min: first, max: last },
+      yAxis: {
+        type: "value", min: 0, max: share ? 100 : undefined,
+        axisLabel: { formatter: value => share ? `${value}%` : value.toLocaleString() },
+      },
+      dataZoom: [{ type: "slider", bottom: 12, showDataShadow: false, ...zoom }, { type: "inside", ...zoom }],
+      series,
+    }, { notMerge: true });
+  }
+
+  function create() {
+    chart?.dispose();
+    container.replaceChildren();
+    chart = echarts.init(container, darkScheme.matches ? "dark" : null);
+    chart.on("datazoom", () => {
+      const { start, end } = chart.getOption().dataZoom[0];
+      zoom = { start, end };
+    });
+    chart.on("legendselectchanged", event => { selected = { ...selected, ...event.selected }; });
+    render();
+  }
+
+  create();
+  controls.addEventListener("change", render);
+  darkScheme.addEventListener("change", create);
+  new ResizeObserver(() => chart.resize()).observe(container);
+}
+
+try {
+  if (!window.echarts) throw new Error("the chart library did not load");
+  start(await loadData());
+} catch (error) {
+  console.error(error);
+  const message = document.createElement("p");
+  message.setAttribute("role", "alert");
+  message.textContent = `Could not load the chart (${error.message}). Reload the page to try again.`;
+  container.replaceChildren(message);
+}
+</script>
+</body>
+</html>
